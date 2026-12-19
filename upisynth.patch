@@ -1,0 +1,439 @@
+diff --git a/scripts/run_local.sh b/scripts/run_local.sh
+old mode 100644
+new mode 100755
+index 988578d..480c6f9
+--- a/scripts/run_local.sh
++++ b/scripts/run_local.sh
+@@ -5,5 +5,4 @@ OUTPUT_DIR=out
+ 
+ # For more command line arguments, see the main entry for more information at
+ # src/main/scala/ldbc/finbench/datagen/LdbcDatagen.scala
+-python3 scripts/run.py --jar $LDBC_SNB_DATAGEN_JAR --main-class ldbc.finbench.datagen.LdbcDatagen --memory 100g
+-  -- --scale-factor 0.1 --output-dir ${OUTPUT_DIR}
++python3 scripts/run.py --jar $LDBC_SNB_DATAGEN_JAR --main-class ldbc.finbench.datagen.LdbcDatagen --memory 200g -- --scale-factor 1 --output-dir ${OUTPUT_DIR}
+diff --git a/src/main/java/ldbc/finbench/datagen/entities/edges/Transfer.java b/src/main/java/ldbc/finbench/datagen/entities/edges/Transfer.java
+index 59d3a98..48409e9 100644
+--- a/src/main/java/ldbc/finbench/datagen/entities/edges/Transfer.java
++++ b/src/main/java/ldbc/finbench/datagen/entities/edges/Transfer.java
+@@ -34,13 +34,10 @@ public class Transfer implements DynamicActivity, Serializable {
+     }
+ 
+     public static Transfer createTransferAndReturn(RandomGeneratorFarm farm, Account from, Account to,
+-                                                   long multiplicityId,
+-                                                   double amount) {
+-        long deleteDate = Math.min(from.getDeletionDate(), to.getDeletionDate());
+-        long creationDate =
+-            Dictionaries.dates.randomAccountToAccountDate(farm.get(RandomGeneratorFarm.Aspect.TRANSFER_DATE), from, to,
+-                                                          deleteDate);
+-        boolean willDelete = from.isExplicitlyDeleted() && to.isExplicitlyDeleted();
++                                                  long multiplicityId,
++                                                  double amount, long creationDate, long deleteDate) {
++        // UPISynth: time comes from UpiTimeDistribution; no account is deleted within the window
++        boolean willDelete = false;
+         Transfer transfer = new Transfer(from, to, amount, creationDate, deleteDate, multiplicityId, willDelete);
+ 
+         // Set ordernum
+diff --git a/src/main/java/ldbc/finbench/datagen/generation/DatagenParams.java b/src/main/java/ldbc/finbench/datagen/generation/DatagenParams.java
+index ed73563..badfadd 100644
+--- a/src/main/java/ldbc/finbench/datagen/generation/DatagenParams.java
++++ b/src/main/java/ldbc/finbench/datagen/generation/DatagenParams.java
+@@ -1,6 +1,7 @@
+ package ldbc.finbench.datagen.generation;
+ 
+ import ldbc.finbench.datagen.config.DatagenConfiguration;
++import ldbc.finbench.datagen.generation.distribution.BinnedLog2Distribution;
+ import ldbc.finbench.datagen.generation.distribution.DegreeDistribution;
+ import ldbc.finbench.datagen.generation.distribution.PowerLawBucketsDistribution;
+ import ldbc.finbench.datagen.generation.distribution.PowerLawFormulaDistribution;
+@@ -176,6 +177,8 @@ public class DatagenParams {
+         if (tsfDegreeDistribution.equals("powerlaw")) {
+             return new PowerLawFormulaDistribution(DatagenParams.inDegreeRegressionFile, DatagenParams.tsfMinNumDegree,
+                                                    DatagenParams.tsfMaxNumDegree);
++        } else if (tsfDegreeDistribution.equals("upibins")) {
++            return new BinnedLog2Distribution("/distributions/upiDegreeLog2Bins.dat");
+         } else if (tsfDegreeDistribution.equals("powerlawbucket")) {
+             return new PowerLawBucketsDistribution();
+         } else {
+@@ -187,6 +190,8 @@ public class DatagenParams {
+         if (tsfDegreeDistribution.equals("powerlaw")) {
+             return new PowerLawFormulaDistribution(DatagenParams.outDegreeRegressionFile, DatagenParams.tsfMinNumDegree,
+                                                    DatagenParams.tsfMaxNumDegree);
++        } else if (tsfDegreeDistribution.equals("upibins")) {
++            return new BinnedLog2Distribution("/distributions/upiDegreeLog2Bins.dat");
+         } else if (tsfDegreeDistribution.equals("powerlawbucket")) {
+             return new PowerLawBucketsDistribution();
+         } else {
+@@ -198,6 +203,8 @@ public class DatagenParams {
+         if (tsfMultiplicityDistribution.equals("powerlaw")) {
+             return new PowerLawFormulaDistribution(DatagenParams.multiplictyPowerlawRegFile,
+                                                    DatagenParams.tsfMinMultiplicity, DatagenParams.tsfMaxMultiplicity);
++        } else if (tsfMultiplicityDistribution.equals("upibins")) {
++            return new BinnedLog2Distribution("/distributions/upiRepetitionLog2Bins.dat");
+         } else if (tsfMultiplicityDistribution.equals("powerlawbucket")) {
+             return new PowerLawBucketsDistribution();
+         } else {
+diff --git a/src/main/java/ldbc/finbench/datagen/generation/distribution/BinnedLog2Distribution.java b/src/main/java/ldbc/finbench/datagen/generation/distribution/BinnedLog2Distribution.java
+new file mode 100644
+index 0000000..55fcbb9
+--- /dev/null
++++ b/src/main/java/ldbc/finbench/datagen/generation/distribution/BinnedLog2Distribution.java
+@@ -0,0 +1,77 @@
++package ldbc.finbench.datagen.generation.distribution;
++
++import java.io.BufferedReader;
++import java.io.InputStreamReader;
++import java.io.Serializable;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.List;
++import java.util.Random;
++
++// Samples a positive integer from shares over log2 bins. Bin k holds the integers
++// whose log2 rounds to k, i.e. [ceil(2^(k-0.5)), ceil(2^(k+0.5)) - 1].
++public class BinnedLog2Distribution extends DegreeDistribution implements Serializable {
++    private final String resource;
++    private final Random random = new Random(0);
++    private int[] exps;
++    private double[] cdf;
++
++    public BinnedLog2Distribution(String resource) {
++        this.resource = resource;
++    }
++
++    @Override
++    public void initialize() {
++        List<Integer> e = new ArrayList<>();
++        List<Double> p = new ArrayList<>();
++        try (BufferedReader br = new BufferedReader(new InputStreamReader(
++                 getClass().getResourceAsStream(resource), "UTF-8"))) {
++            String line;
++            while ((line = br.readLine()) != null) {
++                line = line.trim();
++                if (line.isEmpty()) {
++                    continue;
++                }
++                String[] f = line.split("\\s+");
++                e.add(Integer.parseInt(f[0].replaceAll("[<>=]", "")));  // "<=k"/">=k": merged bin, sampled as bin k
++                p.add(Double.parseDouble(f[1]));
++            }
++        } catch (Exception ex) {
++            throw new RuntimeException("cannot load " + resource, ex);
++        }
++        exps = new int[e.size()];
++        cdf = new double[e.size()];
++        double total = 0;
++        for (double v : p) {
++            total += v;
++        }
++        double run = 0;
++        for (int i = 0; i < e.size(); i++) {
++            exps[i] = e.get(i);
++            run += p.get(i) / total;
++            cdf[i] = run;
++        }
++        cdf[cdf.length - 1] = 1.0;
++    }
++
++    @Override
++    public void reset(long seed) {
++        random.setSeed(seed);
++    }
++
++    @Override
++    public long nextDegree() {
++        if (cdf == null) {
++            initialize();
++        }
++        int i = Arrays.binarySearch(cdf, random.nextDouble());   // pick a bin by its share
++        if (i < 0) {
++            i = -i - 1;
++        }
++        int k = exps[i];
++        long lo = k == 0 ? 1 : (long) Math.ceil(Math.pow(2.0, k - 0.5));
++        long hi = (long) Math.ceil(Math.pow(2.0, k + 0.5)) - 1;
++        long v = (long) Math.floor(Math.pow(2.0, k - 0.5 + random.nextDouble()));  // log-uniform in bin
++        return Math.max(lo, Math.min(hi, v));
++    }
++}
+diff --git a/src/main/java/ldbc/finbench/datagen/generation/distribution/UpiAmountDistribution.java b/src/main/java/ldbc/finbench/datagen/generation/distribution/UpiAmountDistribution.java
+new file mode 100644
+index 0000000..4c0c3b1
+--- /dev/null
++++ b/src/main/java/ldbc/finbench/datagen/generation/distribution/UpiAmountDistribution.java
+@@ -0,0 +1,59 @@
++package ldbc.finbench.datagen.generation.distribution;
++
++import java.io.BufferedReader;
++import java.io.InputStreamReader;
++import java.io.Serializable;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.List;
++import java.util.Random;
++
++public class UpiAmountDistribution implements Serializable {
++    private final int[] exps;      // log2(amount / p99) per bin
++    private final double[] cdf;    // cumulative share, ends at 1.0
++    private final double scale;    // arbitrary; cancels out when normalised by p99
++
++    public UpiAmountDistribution(String resource, double scale) {
++        this.scale = scale;
++        List<Integer> e = new ArrayList<>();
++        List<Double> p = new ArrayList<>();
++        try (BufferedReader br = new BufferedReader(new InputStreamReader(
++                 getClass().getResourceAsStream(resource), "UTF-8"))) {
++            String line;
++            while ((line = br.readLine()) != null) {
++                line = line.trim();
++                if (line.isEmpty()) {
++                    continue;
++                }
++                String[] f = line.split("\\s+");
++                e.add(Integer.parseInt(f[0].replaceAll("[<>=]", "")));  // "<=k"/">=k": merged bin, sampled as bin k
++                p.add(Double.parseDouble(f[1]));
++            }
++        } catch (Exception ex) {
++            throw new RuntimeException("cannot load " + resource, ex);
++        }
++        exps = new int[e.size()];
++        cdf = new double[e.size()];
++        double total = 0;
++        for (double v : p) {
++            total += v;
++        }
++        double run = 0;
++        for (int i = 0; i < e.size(); i++) {
++            exps[i] = e.get(i);
++            run += p.get(i) / total;
++            cdf[i] = run;
++        }
++        cdf[cdf.length - 1] = 1.0;
++    }
++
++    public double nextAmount(Random r) {
++        int i = Arrays.binarySearch(cdf, r.nextDouble());   // stage 1: pick a bin
++        if (i < 0) {
++            i = -i - 1;
++        }
++        double lg = exps[i] - 0.5 + r.nextDouble();         // stage 2: uniform in log space
++        double amt = scale * Math.pow(2.0, lg);
++        return Math.round(amt * 100.0) / 100.0;             // 2 decimals, as FinBench does
++    }
++}
+diff --git a/src/main/java/ldbc/finbench/datagen/generation/distribution/UpiTimeDistribution.java b/src/main/java/ldbc/finbench/datagen/generation/distribution/UpiTimeDistribution.java
+new file mode 100644
+index 0000000..4cba9cb
+--- /dev/null
++++ b/src/main/java/ldbc/finbench/datagen/generation/distribution/UpiTimeDistribution.java
+@@ -0,0 +1,60 @@
++package ldbc.finbench.datagen.generation.distribution;
++
++import java.io.BufferedReader;
++import java.io.InputStreamReader;
++import java.io.Serializable;
++import java.util.Arrays;
++import java.util.Random;
++
++public class UpiTimeDistribution implements Serializable {
++    private static final long ONE_HOUR = 3_600_000L;
++    private static final long ONE_DAY = 24 * ONE_HOUR;
++
++    private final double[] cdf = new double[24];   // cumulative hour-of-day share
++    private final long windowStart;                  // epoch ms, a midnight
++    private final int numDays;
++
++    public UpiTimeDistribution(String resource, long windowStart, int numDays) {
++        this.windowStart = windowStart;
++        this.numDays = numDays;
++        double[] share = new double[24];
++        try (BufferedReader br = new BufferedReader(new InputStreamReader(
++                 getClass().getResourceAsStream(resource), "UTF-8"))) {
++            String line;
++            while ((line = br.readLine()) != null) {
++                line = line.trim();
++                if (line.isEmpty()) {
++                    continue;
++                }
++                String[] f = line.split("\\s+");
++                share[Integer.parseInt(f[0])] = Double.parseDouble(f[1]);
++            }
++        } catch (Exception ex) {
++            throw new RuntimeException("cannot load " + resource, ex);
++        }
++        double total = 0;
++        for (double v : share) {
++            total += v;
++        }
++        double run = 0;
++        for (int h = 0; h < 24; h++) {
++            run += share[h] / total;
++            cdf[h] = run;
++        }
++        cdf[23] = 1.0;
++    }
++
++    public long nextTime(Random r) {
++        long day = r.nextInt(numDays);                       // day: uniform in the window
++        int h = Arrays.binarySearch(cdf, r.nextDouble());    // hour: from the UPI shares
++        if (h < 0) {
++            h = -h - 1;
++        }
++        long offset = (long) (r.nextDouble() * ONE_HOUR);    // moment: uniform in the hour
++        return windowStart + day * ONE_DAY + h * ONE_HOUR + offset;
++    }
++
++    public long windowEnd() {
++        return windowStart + numDays * ONE_DAY;
++    }
++}
+diff --git a/src/main/java/ldbc/finbench/datagen/generation/events/TransferEvent.java b/src/main/java/ldbc/finbench/datagen/generation/events/TransferEvent.java
+index 146df47..9a6dd07 100644
+--- a/src/main/java/ldbc/finbench/datagen/generation/events/TransferEvent.java
++++ b/src/main/java/ldbc/finbench/datagen/generation/events/TransferEvent.java
+@@ -11,6 +11,8 @@ import ldbc.finbench.datagen.entities.edges.Transfer;
+ import ldbc.finbench.datagen.entities.nodes.Account;
+ import ldbc.finbench.datagen.generation.DatagenParams;
+ import ldbc.finbench.datagen.generation.distribution.DegreeDistribution;
++import ldbc.finbench.datagen.generation.distribution.UpiAmountDistribution;
++import ldbc.finbench.datagen.generation.distribution.UpiTimeDistribution;
+ import ldbc.finbench.datagen.util.RandomGeneratorFarm;
+ 
+ public class TransferEvent implements Serializable {
+@@ -20,6 +22,8 @@ public class TransferEvent implements Serializable {
+     private final Random amountRandom;
+     private final DegreeDistribution multiplicityDist;
+     private double partRatio;
++    private final UpiAmountDistribution amountDist;
++    private final UpiTimeDistribution timeDist;
+ 
+     public TransferEvent(double partRatio) {
+         this.partRatio = partRatio;
+@@ -29,6 +33,9 @@ public class TransferEvent implements Serializable {
+         amountRandom = new Random(DatagenParams.defaultSeed);
+         multiplicityDist = DatagenParams.getTsfMultiplicityDistribution();
+         multiplicityDist.initialize();
++        amountDist = new UpiAmountDistribution("/distributions/upiAmountLog2Bins.dat", 1e6);
++        // 31-day window starting 2026-07-01 00:00 UTC, an arbitrary date (mid-2026); hours are read as local time
++        timeDist = new UpiTimeDistribution("/distributions/upiHourOfDay.dat", 1782864000000L, 31);
+     }
+ 
+     private void resetState(int seed) {
+@@ -57,16 +64,19 @@ public class TransferEvent implements Serializable {
+     // Generation to parts will mess up the average degree(make it bigger than expected) caused by ceiling operations.
+     // Also, it will mess up the long tail range of powerlaw distribution of degrees caused by 1 rounded to 2.
+     // See the plot drawn by check_transfer.py for more details.
+-    public List<Transfer> transferPart(List<Account> accounts, int blockId) {
++    public List<Transfer> transferPart(List<Account> accounts, int blockId, int partIdx) {
+         resetState(blockId);
+ 
+         List<Integer> availableToAccountIds = getIndexList(accounts.size()); // available transferTo accountIds
+ 
+-        // scale to percentage
++        // UPISynth: split each cap into whole-number shares that sum exactly to the cap.
++        // The original ceil() rounded every share up, so a cap of 1 became 1 in every part.
++        int numParts = (int) Math.round(1.0 / partRatio);
+         accounts.forEach(
+             account -> {
+-                account.setMaxOutDegree((long) Math.ceil(account.getRawMaxOutDegree() * partRatio));
+-                account.setMaxInDegree((long) Math.ceil(account.getRawMaxInDegree() * partRatio));
++                long id = account.getAccountId();
++                account.setMaxOutDegree(share(account.getRawMaxOutDegree(), numParts, partIdx, id));
++                account.setMaxInDegree(share(account.getRawMaxInDegree(), numParts, partIdx, id + 1));
+             }
+         );
+ 
+@@ -86,8 +96,10 @@ public class TransferEvent implements Serializable {
+                     long numTransfers = Math.min(multiplicityDist.nextDegree(),
+                                                  Math.min(from.getAvailableOutDegree(), to.getAvailableInDegree()));
+                     for (int mindex = 0; mindex < numTransfers; mindex++) {
++                        double amount = amountDist.nextAmount(amountRandom);
++                        long time = timeDist.nextTime(randomFarm.get(RandomGeneratorFarm.Aspect.TRANSFER_DATE));
+                         transfers.add(Transfer.createTransferAndReturn(randomFarm, from, to, mindex,
+-                                                amountRandom.nextDouble() * DatagenParams.tsfMaxAmount));
++                                                                       amount, time, timeDist.windowEnd()));
+                     }
+                     if (to.getAvailableInDegree() == 0) {
+                         availableToAccountIds.remove(j);
+@@ -108,6 +120,15 @@ public class TransferEvent implements Serializable {
+         return transfers;
+     }
+ 
++    // Whole-number share of a cap for one part. Each part takes cap / numParts, and the
++    // remainder goes to exactly (cap % numParts) parts, chosen by rotating on the account id.
++    private static long share(long raw, int numParts, int partIdx, long salt) {
++        long base = raw / numParts;
++        long rem = raw % numParts;
++        long slot = Math.floorMod(salt + partIdx, (long) numParts);
++        return base + (slot < rem ? 1 : 0);
++    }
++
+     private boolean distanceProbOK(int distance) {
+         if (DatagenParams.tsfGenerationMode.equals("loose")) {
+             return true;
+@@ -118,9 +139,9 @@ public class TransferEvent implements Serializable {
+     }
+ 
+     // Transfer to self is not allowed
++    // UPISynth: every account exists for the whole window, so lifetimes don't constrain pairs
+     private boolean cannotTransfer(Account from, Account to) {
+-        return from.getDeletionDate() < to.getCreationDate() + DatagenParams.activityDelta
+-            || from.getCreationDate() + DatagenParams.activityDelta > to.getDeletionDate()
+-            || from.equals(to) || from.getAvailableOutDegree() == 0 || to.getAvailableInDegree() == 0;
++        return from.equals(to) || from.getAvailableOutDegree() == 0 || to.getAvailableInDegree() == 0;
+     }
++
+ }
+diff --git a/src/main/resources/params_default.ini b/src/main/resources/params_default.ini
+index 15a7831..5963d41 100644
+--- a/src/main/resources/params_default.ini
++++ b/src/main/resources/params_default.ini
+@@ -16,8 +16,8 @@ medium.blockedMediumRatio:0.05
+ 
+ own.maxAccounts:5
+ 
+-transfer.degreeDistribution:powerlaw
+-transfer.multiplicityDistribution:powerlaw
++transfer.degreeDistribution:upibins
++transfer.multiplicityDistribution:upibins
+ transfer.minMultiplicity:1
+ transfer.maxMultiplicity:100
+ transfer.baseProbCorrelated:0.99
+diff --git a/src/main/scala/ldbc/finbench/datagen/generation/generators/ActivityGenerator.scala b/src/main/scala/ldbc/finbench/datagen/generation/generators/ActivityGenerator.scala
+index 1285fdd..913e870 100644
+--- a/src/main/scala/ldbc/finbench/datagen/generation/generators/ActivityGenerator.scala
++++ b/src/main/scala/ldbc/finbench/datagen/generation/generators/ActivityGenerator.scala
+@@ -161,19 +161,28 @@ class ActivityGenerator()(implicit spark: SparkSession) extends Serializable wit
+   def transferEvent(accountRDD: RDD[Account]): RDD[Transfer] = {
+     val transferEvent = new TransferEvent(1.0 / DatagenParams.tsfShuffleTimes)
+ 
+-    def generateTransferParts(accounts: Iterator[Account], blockId: Int): Iterator[Transfer] = {
+-      val transferList = transferEvent.transferPart(accounts.toList.asJava, blockId)
++    def generateTransferParts(accounts: Iterator[Account], blockId: Int, partIdx: Int): Iterator[Transfer] = {
++      val transferList = transferEvent.transferPart(accounts.toList.asJava, blockId, partIdx)
+       for {transfer <- transferList.iterator().asScala} yield transfer
+     }
+ 
+     if (DatagenParams.tsfShuffleTimes == 1) {
+-      accountRDD.mapPartitions(generateTransferParts(_, TaskContext.getPartitionId())).cache()
++      accountRDD.mapPartitions(generateTransferParts(_, TaskContext.getPartitionId(), 0)).cache()
+     } else {
++      val numParts = accountRDD.getNumPartitions
+       val transferParts = new Array[RDD[Transfer]](DatagenParams.tsfShuffleTimes)
+-      transferParts(0) = accountRDD.mapPartitions(generateTransferParts(_, 0)).cache()
++      transferParts(0) = accountRDD
++        .mapPartitions(generateTransferParts(_, TaskContext.getPartitionId(), 0))
++        .cache()
+       for {i <- 1 until DatagenParams.tsfShuffleTimes} {
+-        // shuffle and generate new transfer parts
+-        transferParts(i) = accountRDD.repartition(accountRDD.getNumPartitions).mapPartitions(generateTransferParts(_, i + TaskContext.getPartitionId()))
++        // UPISynth: each part gets its own block assignment, keyed on (account, part).
++        // repartition() with an unchanged partition count assigned identical blocks to
++        // every part after the first, so the same pairs were matched again.
++        transferParts(i) = accountRDD
++          .map(a => (scala.util.hashing.MurmurHash3.productHash((a.getAccountId, i)), a))
++          .partitionBy(new org.apache.spark.HashPartitioner(numParts))
++          .values
++          .mapPartitions(generateTransferParts(_, i * numParts + TaskContext.getPartitionId(), i))
+       }
+       transferParts.foldLeft(spark.sparkContext.emptyRDD[Transfer]) {
+         _ union _
